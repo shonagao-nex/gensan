@@ -1,48 +1,56 @@
-import time
-import threading
+import argparse
 import datetime
-import serial
 import sys
+import time
+from pathlib import Path
 
-READ_INTERVAL = 30   # seconds
+import serial
 
-def main(filename):
-    vac = [0]
-    running = [True]  # Running flag
 
-    # Start the vacuum reading thread
-    thread_vac_read = threading.Thread(target=read_vacuum, args=(vac, filename, running))
-    thread_vac_read.start()
+READ_INTERVAL = 30  # seconds
+SERIAL_PORT = "/dev/serial/by-id/usb-Prolific_Technology_Inc._USB-Serial_Controller-if00-port0"
 
+
+def main(filename=None):
     try:
-        while thread_vac_read.is_alive():
-            thread_vac_read.join(timeout=1)
+        if filename is None:
+            log_dir = Path(__file__).resolve().parent / "logs"
+            log_dir.mkdir(exist_ok=True)
+            filename = log_dir / f"{datetime.datetime.now():%Y%m%d_%H%M%S}.log"
+
+        with serial.Serial(SERIAL_PORT, timeout=0.5) as ser, open(filename, "a") as log:
+            while True:
+                ser.write(b"$PRD\r")
+                response = ser.readline()
+                timestamp = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+
+                if not response:
+                    print(f"{timestamp} WARNING: No response from the gauge.", file=sys.stderr)
+                else:
+                    try:
+                        pressure = float(response.decode()[3:-1])
+                    except ValueError:
+                        print(f"{timestamp} WARNING: Invalid gauge response: {response!r}", file=sys.stderr)
+                    else:
+                        output = f"{timestamp}  {pressure:.2e} Pa"
+                        log.write(output + "\n")
+                        log.flush()
+                        print(output)
+
+                time.sleep(READ_INTERVAL)
     except KeyboardInterrupt:
         print("Program interrupted by user, shutting down...")
-        running[0] = False  # Set running flag to False
-        thread_vac_read.join()  # Wait for the thread to finish
+        return 0
+    except serial.SerialException as error:
+        print(f"ERROR: Serial communication on {SERIAL_PORT} failed: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"ERROR: Could not save the vacuum log: {error}", file=sys.stderr)
+        return 1
 
-def read_vacuum(vac, filename, running):
-    ser = serial.Serial("/dev/ttyUSB2", timeout=0.5)
-    with open(filename, "a") as f:
-        while running[0]:
-            ser.write("$PRD\r".encode())
-            line = ser.readline().decode()
-            if line:  # Check if line is not empty
-                try:
-                    vac[0] = float(line[3:-1])
-                    t = datetime.datetime.now()
-                    output = f'{t:%Y/%m/%d %H:%M:%S}  {vac[0]:.2e} Pa'
-                    print(output)
-                    f.write(output + '\n')
-                    f.flush()
-                except ValueError:
-                    print("Error processing line:", line)
-            time.sleep(READ_INTERVAL)
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("Usage: python script.py <filename>")
-        sys.exit(1)
-    main(sys.argv[1])
-
+    parser = argparse.ArgumentParser(description="Log vacuum pressure from a serial gauge.")
+    parser.add_argument("filename", nargs="?", help="log file (default: a timestamped file under logs/)")
+    args = parser.parse_args()
+    sys.exit(main(args.filename))

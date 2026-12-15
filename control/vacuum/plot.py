@@ -1,101 +1,148 @@
-import matplotlib.pyplot as plt
+#!/usr/bin/env python3
+
+import argparse
+from datetime import datetime, timedelta
+from math import isfinite
+from pathlib import Path
+
 import matplotlib.dates as mdates
-import datetime
-import sys
-import os, time
-from matplotlib.animation import FuncAnimation
-from matplotlib.ticker import ScalarFormatter, FormatStrFormatter, LogFormatter
+import matplotlib.pyplot as plt
+from matplotlib.widgets import RadioButtons
 
-def read_data(filename):
-    if not os.path.exists(filename):
-        print(f"Error: The file '{filename}' does not exist.")
-        sys.exit(1)
 
+TIME_RANGES = {
+    "20 min": timedelta(minutes=20),
+    "1 hour": timedelta(hours=1),
+    "4 hours": timedelta(hours=4),
+    "24 hours": timedelta(hours=24),
+    "All": None,
+}
+UPDATE_INTERVAL_MS = 5000
+
+
+def read_log(path):
     times = []
     pressures = []
-    with open(filename, 'r') as file:
-        for line in file:
-            if line.strip():
-                parts = line.split()
-                date_time_str = parts[0] + ' ' + parts[1]
-                pressure = float(parts[2])
+    with path.open() as log:
+        for line in log:
+            fields = line.split()
+            if len(fields) < 3:
+                continue
 
-                time_obj = datetime.datetime.strptime(date_time_str, '%Y/%m/%d %H:%M:%S')
+            try:
+                timestamp = datetime.strptime(" ".join(fields[:2]), "%Y/%m/%d %H:%M:%S")
+                pressure = float(fields[2])
+            except ValueError:
+                continue
 
-                times.append(time_obj)
+            if isfinite(pressure) and pressure > 0:
+                times.append(timestamp)
                 pressures.append(pressure)
 
     return times, pressures
 
-def init():
-    times, pressures = read_data(filename)
-    ln.set_data(times, pressures)
-    set_scale(pressures)
-    return ln,
 
-def update(frame):
-    times, pressures = read_data(filename)
-    ln.set_data(times, pressures)
-    set_scale(pressures)
-    adjust_axes(times, pressures)
-    return ln,
+def show_logs(paths):
+    figure, grid = plt.subplots(
+        len(paths), 1, sharex=True, squeeze=False, figsize=(10, 3 + 2 * len(paths))
+    )
+    axes = grid[:, 0]
+    figure.subplots_adjust(right=0.79, hspace=0.42, bottom=0.15)
 
-def set_scale(pressures):
-#    ax.set_yscale('linear')
-#    ax.yaxis.set_major_formatter(FormatStrFormatter('%.3e'))
-    ax.set_yscale('log')
-#    ax.yaxis.set_major_formatter(ScalarFormatter())
-    ax.yaxis.set_major_formatter(LogFormatter())
+    traces = []
+    for axis in axes:
+        trace, = axis.plot([], [], ".-")
+        traces.append(trace)
+        axis.set_yscale("log")
+        axis.set_ylabel("Pressure (Pa)")
+        axis.grid(True, which="major", alpha=0.35)
 
-def adjust_axes(times, pressures):
-#    if times:
-#        xmax = times[-1]
-#        xmin = xmax - datetime.timedelta(hours=12)
-#    else:
-    xmin = times[0]
-    xmax = datetime.datetime.now()
+    time_axis = axes[-1]
+    time_axis.set_xlabel("Log 1 time" if len(paths) == 2 else "Time")
+    locator = mdates.AutoDateLocator()
+    time_axis.xaxis.set_major_locator(locator)
+    time_axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
 
-    if max(pressures) > 0.1:
-        ymin = min(pressures) / 2
-        ymax = 0.1
-    else:
-        ymin = min(pressures) / 2
-        ymax = max(pressures) * 2
+    range_axis = figure.add_axes([0.81, 0.40, 0.17, 0.38])
+    range_axis.set_title("Time range")
+    selector = RadioButtons(range_axis, list(TIME_RANGES), active=len(TIME_RANGES) - 1)
+    datasets = []
 
-    ax.set_xlim(xmin, xmax)
-    ax.set_ylim(ymin, ymax)
+    def redraw(_label=None):
+        first_times = datasets[0][0]
+        start = first_times[0] if first_times else None
+        extent = []
+
+        for index, ((times, pressures, note), axis, trace, path) in enumerate(
+            zip(datasets, axes, traces, paths)
+        ):
+            if index == 1 and times:
+                if start is None:
+                    times, pressures = [], []
+                    note = "waiting for log 1"
+                else:
+                    offset = start - times[0]
+                    times = [timestamp + offset for timestamp in times]
+
+            axis.set_title(f"{path.name} ({note})" if note else path.name)
+            trace.set_data(mdates.date2num(times), pressures)
+            if times:
+                extent.extend((min(times), max(times)))
+                axis.relim()
+                axis.autoscale_view(scalex=False)
+
+        if first_times:
+            duration = TIME_RANGES[selector.value_selected]
+            if duration is None:
+                left, right = min(extent), max(extent)
+                if left == right:
+                    left -= timedelta(seconds=1)
+                    right += timedelta(seconds=1)
+            else:
+                right = max(first_times)
+                left = right - duration
+            time_axis.set_xlim(mdates.date2num(left), mdates.date2num(right))
+
+        figure.canvas.draw_idle()
+
+    def refresh():
+        datasets.clear()
+        for path in paths:
+            try:
+                times, pressures = read_log(path)
+                note = "" if times else "waiting for data"
+            except (OSError, UnicodeError):
+                times, pressures, note = [], [], "unable to read log"
+            datasets.append((times, pressures, note))
+        redraw()
+
+    refresh()
+    selector.on_clicked(redraw)
+    timer = figure.canvas.new_timer(interval=UPDATE_INTERVAL_MS)
+    timer.add_callback(refresh)
+    timer.start()
+    try:
+        plt.show()
+    finally:
+        timer.stop()
+        plt.close(figure)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Plot one or two vacuum pressure logs.")
+    parser.add_argument("logs", metavar="logfile", type=Path, nargs="+")
+    args = parser.parse_args()
+    if len(args.logs) > 2:
+        parser.error("specify one or two log files")
+    for path in args.logs:
+        if not path.is_file():
+            parser.error(f"log file not found: {path}")
+
+    try:
+        show_logs(args.logs)
+    except KeyboardInterrupt:
+        pass
+
 
 if __name__ == "__main__":
-    try:
-        if len(sys.argv) != 2:
-            print("Usage: python script.py <filename>")
-            sys.exit(1)
-
-        filename = sys.argv[1]
-        times, pressures = read_data(filename)
-
-        fig, ax = plt.subplots()
-        ln, = ax.plot(times, pressures, 'ro', animated=True)
-
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d %H:%M:%S'))
-        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
-        plt.xticks(rotation=30, ha='right')
-
-        plt.title(filename)
-        plt.xlabel('Date and Time')
-        plt.ylabel('Pressure (Pa)')
-
-#        plt.grid(True)
-        plt.tight_layout()
-#        time.sleep(1)
-
-        ani = FuncAnimation(fig, update, init_func=init, blit=True, interval=5000)
-        plt.show()
-    except KeyboardInterrupt:
-        print("Program interrupted by user. Exiting...")
-        try:
-            plt.close(fig)  # Try to close the matplotlib figure to clean up resources
-        except Exception as e:
-            print(f"Failed to close the figure: {e}")
-        sys.exit(0)
-
+    main()
