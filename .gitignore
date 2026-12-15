@@ -102,3 +102,4 @@
 *.old
 *pycache*
 *.gif
+*.log

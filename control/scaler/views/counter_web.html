@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scaler</title>
+  <style>
+    body {
+      max-width: 32rem;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font-family: system-ui, sans-serif;
+      color: #162333;
+      background: #f4f6f8;
+    }
+    dl {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 0.75rem 1rem;
+      align-items: baseline;
+      padding: 1rem;
+      background: white;
+      border: 1px solid #c8d1da;
+    }
+    dd {
+      margin: 0;
+      font-size: 1.5rem;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    button {
+      min-width: 5rem;
+      min-height: 2.75rem;
+      font: inherit;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Scaler</h1>
+    <p id="status" role="status">接続中</p>
+    <dl>
+      <dt>カウント</dt><dd id="count">—</dd>
+      <dt>経過時間</dt><dd id="elapsed">—</dd>
+      <dt>平均電流</dt><dd id="current">—</dd>
+    </dl>
+    <div class="controls">
+      <button id="start" type="button" disabled>Start</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="reset" type="button" disabled>Reset</button>
+    </div>
+  </main>
+  <script>
+    const statusLabel = document.getElementById("status");
+    const count = document.getElementById("count");
+    const elapsed = document.getElementById("elapsed");
+    const current = document.getElementById("current");
+    const start = document.getElementById("start");
+    const stop = document.getElementById("stop");
+    const reset = document.getElementById("reset");
+
+    let latest = null;
+    let commandPending = false;
+    let commandVersion = 0;
+
+    function updateButtons() {
+      start.disabled = commandPending || !latest || latest.running;
+      stop.disabled = commandPending || !latest || !latest.running;
+      reset.disabled = commandPending || !latest || latest.running;
+    }
+
+    function showState(state) {
+      latest = state;
+      statusLabel.textContent = state.running ? "計測中" : "停止中";
+      count.textContent = state.count;
+      elapsed.textContent = state.elapsed.toFixed(3) + " s";
+      current.textContent = state.current.toFixed(3) + " nQ/s";
+      updateButtons();
+    }
+
+    async function fetchState(path, options) {
+      const result = await fetch(path, options);
+      if (!result.ok) {
+        throw new Error("HTTP " + result.status);
+      }
+      return result.json();
+    }
+
+    async function poll() {
+      const version = commandVersion;
+      try {
+        if (!commandPending) {
+          const state = await fetchState("/api/status", {cache: "no-store"});
+          if (version === commandVersion && !commandPending) {
+            showState(state);
+          }
+        }
+      } catch {
+        if (version === commandVersion && !commandPending) {
+          latest = null;
+          statusLabel.textContent = "接続できません。再接続中";
+          updateButtons();
+        }
+      } finally {
+        setTimeout(poll, 200);
+      }
+    }
+
+    async function sendCommand(action) {
+      commandVersion += 1;
+      commandPending = true;
+      updateButtons();
+      try {
+        const state = await fetchState("/api/" + action, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: "{}",
+        });
+        showState(state);
+      } catch {
+        latest = null;
+        statusLabel.textContent = "操作結果を取得できません。状態を再確認中";
+      } finally {
+        commandPending = false;
+        updateButtons();
+      }
+    }
+
+    start.addEventListener("click", () => sendCommand("start"));
+    stop.addEventListener("click", () => sendCommand("stop"));
+    reset.addEventListener("click", () => sendCommand("reset"));
+    poll();
+  </script>
+</body>
+</html>
